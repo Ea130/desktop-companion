@@ -1,0 +1,851 @@
+name: Build Desktop Companion APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare Pet Images
+        run: |
+          python3 -m pip install --quiet pillow numpy scipy
+          python3 - << 'PY'
+          import os, numpy as np
+          from PIL import Image, ImageFilter
+          from scipy import ndimage
+
+          os.makedirs("build_proj/res/drawable-nodpi", exist_ok=True)
+          os.makedirs("build_proj/res/drawable", exist_ok=True)
+
+          def process_img(src, dst, target_h=500, max_w=560, fallback="idle.png"):
+              real_src = src if os.path.exists(src) else fallback
+              if not os.path.exists(real_src):
+                  real_src = "idle.png"
+              im = Image.open(real_src).convert("RGBA")
+              arr = np.array(im)
+              rgb = arr[:, :, :3].astype(np.float32)
+              maxc = rgb.max(axis=2)
+              minc = rgb.min(axis=2)
+              sat = maxc - minc
+
+              cand = (minc > 214) & (sat < 30)
+              labeled, _ = ndimage.label(cand)
+              border_labels = set(np.unique(np.concatenate([
+                  labeled[0, :], labeled[-1, :], labeled[:, 0], labeled[:, -1]
+              ])))
+              border_labels.discard(0)
+              bg_mask = np.isin(labeled, list(border_labels))
+              alpha = np.where(bg_mask, 0, 255).astype(np.uint8)
+
+              fg = alpha > 25
+              flabeled, fn = ndimage.label(fg)
+              if fn > 0:
+                  sizes = ndimage.sum(fg, flabeled, range(1, fn + 1))
+                  main_idx = int(np.argmax(sizes)) + 1
+                  main_size = sizes[main_idx - 1]
+                  keep = [i + 1 for i, s in enumerate(sizes) if s > main_size * 0.02]
+                  fg_mask = np.isin(flabeled, keep)
+                  alpha = np.where(fg_mask, alpha, 0).astype(np.uint8)
+
+              alpha = np.array(Image.fromarray(alpha, mode="L").filter(ImageFilter.GaussianBlur(0.7)))
+              arr[:, :, 3] = alpha
+
+              ys, xs = np.where(arr[:, :, 3] > 25)
+              if len(xs) == 0:
+                  raise RuntimeError("No foreground in " + src)
+              y0, y1 = ys.min(), ys.max() + 1
+              x0, x1 = xs.min(), xs.max() + 1
+              crop = Image.fromarray(arr[y0:y1, x0:x1], mode="RGBA")
+
+              scale = min(target_h / crop.height, max_w / crop.width)
+              new_w = max(1, int(round(crop.width * scale)))
+              new_h = max(1, int(round(crop.height * scale)))
+              crop = crop.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+              canvas = Image.new("RGBA", (600, 560), (0, 0, 0, 0))
+              px = (600 - crop.width) // 2
+              py = 560 - crop.height - 20
+              canvas.alpha_composite(crop, (px, py))
+              canvas.save(dst)
+
+          stand_imgs = [
+              ("idle.png", "pet_idle.png", 500, 560),
+              ("angry.png", "pet_angry.png", 500, 560),
+              ("shock.png", "pet_shock.png", 500, 560),
+              ("skirt_prep.png", "pet_skirt_prep.png", 500, 560),
+              ("skirt_play.png", "pet_skirt_play.png", 500, 560),
+              ("walk_right.png", "pet_walk_right.png", 500, 560),
+              ("walk_left.png", "pet_walk_left.png", 500, 560),
+          ]
+          for src, dst, th, mw in stand_imgs:
+              process_img(src, "build_proj/res/drawable-nodpi/" + dst, th, mw)
+
+          sit_imgs = [
+              ("sit_center.png", "pet_sit_center.png"),
+              ("sit_tilt.png", "pet_sit_tilt.png"),
+              ("sit_up.png", "pet_sit_up.png"),
+              ("sit_happy.png", "pet_sit_happy.png"),
+          ]
+          for src, dst in sit_imgs:
+              process_img(src, "build_proj/res/drawable-nodpi/" + dst, 410, 530, fallback="sit_center.png")
+
+          icon = Image.open("build_proj/res/drawable-nodpi/pet_idle.png").convert("RGBA")
+          icon = icon.resize((192, 192), Image.Resampling.LANCZOS)
+          icon.save("build_proj/res/drawable/ic_launcher.png")
+          PY
+
+      - name: Generate Project & Build APK
+        run: |
+          mkdir -p build_proj/src/com/ning/pet build_proj/res/values
+
+          cat << 'EOF' > build_proj/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.ning.pet">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application
+                  android:label="宁荣荣桌宠"
+                  android:icon="@drawable/ic_launcher"
+                  android:allowBackup="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".PetService" android:exported="false"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > build_proj/src/com/ning/pet/MainActivity.java
+          package com.ning.pet;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.CompoundButton;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.SeekBar;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private TextView statusView;
+              private TextView sizeLabel;
+              private SharedPreferences prefs;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("ning_pet", MODE_PRIVATE);
+
+                  ScrollView scroll = new ScrollView(this);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(48, 56, 48, 48);
+                  root.setBackgroundColor(Color.rgb(245, 250, 250));
+                  scroll.addView(root);
+
+                  TextView title = new TextView(this);
+                  title.setText("宁荣荣 · 桌面灵宠");
+                  title.setTextSize(24);
+                  title.setTextColor(Color.rgb(40, 80, 80));
+                  title.setGravity(Gravity.CENTER);
+                  root.addView(title);
+
+                  statusView = new TextView(this);
+                  statusView.setTextSize(16);
+                  statusView.setPadding(0, 20, 0, 28);
+                  statusView.setGravity(Gravity.CENTER);
+                  root.addView(statusView);
+
+                  Button btnAuth = new Button(this);
+                  btnAuth.setText("1. 授予悬浮窗权限");
+                  btnAuth.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                      }
+                  });
+                  root.addView(btnAuth);
+
+                  Button btnStart = new Button(this);
+                  btnStart.setText("2. 放宁荣荣出来");
+                  btnStart.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          if (!Settings.canDrawOverlays(MainActivity.this)) {
+                              Toast.makeText(MainActivity.this, "请先授予悬浮窗权限", Toast.LENGTH_SHORT).show();
+                              return;
+                          }
+                          startForegroundService(new Intent(MainActivity.this, PetService.class));
+                          Toast.makeText(MainActivity.this, "已放出！回到桌面看她吧～", Toast.LENGTH_SHORT).show();
+                          finish();
+                      }
+                  });
+                  root.addView(btnStart);
+
+                  Button btnStop = new Button(this);
+                  btnStop.setText("3. 暂时收起桌宠");
+                  btnStop.setOnClickListener(new View.OnClickListener() {
+                      @Override
+                      public void onClick(View v) {
+                          stopService(new Intent(MainActivity.this, PetService.class));
+                          Toast.makeText(MainActivity.this, "已收起", Toast.LENGTH_SHORT).show();
+                          updateStatus();
+                      }
+                  });
+                  root.addView(btnStop);
+
+                  Switch wanderSwitch = new Switch(this);
+                  wanderSwitch.setText("待机时自行游荡（坐下10秒后）");
+                  wanderSwitch.setTextSize(16);
+                  wanderSwitch.setTextColor(Color.rgb(50, 70, 70));
+                  wanderSwitch.setPadding(0, 28, 0, 8);
+                  wanderSwitch.setChecked(prefs.getBoolean("wander", true));
+                  wanderSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+                      @Override
+                      public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
+                          prefs.edit().putBoolean("wander", isChecked).apply();
+                      }
+                  });
+                  root.addView(wanderSwitch);
+
+                  sizeLabel = new TextView(this);
+                  sizeLabel.setTextSize(15);
+                  sizeLabel.setTextColor(Color.rgb(50, 70, 70));
+                  int curSize = prefs.getInt("size_dp", 150);
+                  sizeLabel.setText("桌宠大小：" + curSize + " dp（桌面也可双指捏合）");
+                  sizeLabel.setPadding(0, 18, 0, 4);
+                  root.addView(sizeLabel);
+
+                  SeekBar seekSize = new SeekBar(this);
+                  seekSize.setMax(360 - 70);
+                  seekSize.setProgress(Math.max(0, Math.min(290, curSize - 70)));
+                  seekSize.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                          int dp = 70 + progress;
+                          sizeLabel.setText("桌宠大小：" + dp + " dp（桌面也可双指捏合）");
+                          prefs.edit().putInt("size_dp", dp).apply();
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar seekBar) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar seekBar) {
+                      }
+                  });
+                  root.addView(seekSize);
+
+                  TextView tips = new TextView(this);
+                  tips.setText("\n玩法：\n· 3秒无移动慢慢坐下；坐下后头部左歪/抬头循环，无全身缩放穿模\n· 坐下时点击：闭眼笑；连点同样只切表情\n· 连续坐下2次后，待机满5秒必定摆弄裙摆\n· 坐下10秒后开启游荡时每次走两步\n· 拖动：立即震惊站立+被拎起晃动，无过渡动画\n· 双指捏合：缩放（70～360dp）\n\n小米/荣耀建议开自启动，电池设为无限制。");
+                  tips.setTextSize(14);
+                  tips.setTextColor(Color.rgb(80, 90, 90));
+                  tips.setPadding(0, 24, 0, 0);
+                  root.addView(tips);
+
+                  setContentView(scroll);
+              }
+
+              private void updateStatus() {
+                  boolean ok = Settings.canDrawOverlays(this);
+                  statusView.setText(ok ? "悬浮窗权限：已授予 ✅" : "悬浮窗权限：未授予 ⚠️");
+                  statusView.setTextColor(ok ? Color.rgb(20, 130, 80) : Color.rgb(190, 70, 60));
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  updateStatus();
+              }
+          }
+          EOF
+          cat << 'EOF' > build_proj/src/com/ning/pet/PetService.java
+package com.ning.pet;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.PixelFormat;
+import android.graphics.Point;
+import android.graphics.Rect;
+import android.graphics.RectF;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+
+public class PetService extends Service {
+    private static final int MIN_DP = 70;
+    private static final int MAX_DP = 360;
+
+    private static final int MODE_STAND = 0;
+    private static final int MODE_SIT = 1;
+    private static final int MODE_WALK = 2;
+    private static final int MODE_SKIRT = 3;
+    private static final int MODE_DRAG = 4;
+
+    private WindowManager wm;
+    private PetView petView;
+    private WindowManager.LayoutParams params;
+    private Handler handler;
+    private SharedPreferences prefs;
+    private SharedPreferences.OnSharedPreferenceChangeListener prefListener;
+
+    private int sizePx, minPx, maxPx, screenW, screenH;
+    private float density;
+
+    private boolean facingLeft = false;
+    private boolean scaling = false;
+    private boolean multiTouch = false;
+    private float downRawX, downRawY;
+    private int startX, startY;
+    private float initSpan = 0f;
+    private int initSizePx = 0;
+
+    private int mode = MODE_STAND;
+    private int sitCount = 0; // 连续坐下次数 0,1,2
+    private long lastActivityTime = 0;
+    private long sitStartTime = 0;
+    private long tapHappyUntil = 0;
+    private long standEmoUntil = 0;
+    private int standEmoType = 0; // 1 shock, 2 angry
+
+    private long walkStartTime = 0;
+    private int walkDir = -1; // -1 left, 1 right
+    private int walkTotalMs = 900; // 两步
+    private long skirtStartTime = 0;
+    private int lastSkirtFrame = 0;
+
+    private long lastTapTime = 0;
+    private int tapCount = 0;
+    private float phase = 0f;
+
+    private Bitmap bmpIdle, bmpAngry, bmpShock, bmpSkirtPrep, bmpSkirtPlay;
+    private Bitmap bmpWalkRight, bmpWalkLeft;
+    private Bitmap bmpSitCenter, bmpSitTilt, bmpSitUp, bmpSitHappy;
+
+    private boolean wanderEnabled = true;
+
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            tick();
+            handler.postDelayed(this, 33);
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        setupNotification();
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        density = getResources().getDisplayMetrics().density;
+        minPx = (int) (MIN_DP * density);
+        maxPx = (int) (MAX_DP * density);
+
+        prefs = getSharedPreferences("ning_pet", MODE_PRIVATE);
+        int savedDp = Math.max(MIN_DP, Math.min(MAX_DP, prefs.getInt("size_dp", 150)));
+        sizePx = (int) (savedDp * density);
+        wanderEnabled = prefs.getBoolean("wander", true);
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            Rect r = wm.getCurrentWindowMetrics().getBounds();
+            screenW = r.width();
+            screenH = r.height();
+        } else {
+            Point p = new Point();
+            wm.getDefaultDisplay().getRealSize(p);
+            screenW = p.x;
+            screenH = p.y;
+        }
+
+        bmpIdle = dec(R.drawable.pet_idle);
+        bmpAngry = dec(R.drawable.pet_angry);
+        bmpShock = dec(R.drawable.pet_shock);
+        bmpSkirtPrep = dec(R.drawable.pet_skirt_prep);
+        bmpSkirtPlay = dec(R.drawable.pet_skirt_play);
+        bmpWalkRight = dec(R.drawable.pet_walk_right);
+        bmpWalkLeft = dec(R.drawable.pet_walk_left);
+        bmpSitCenter = dec(R.drawable.pet_sit_center);
+        bmpSitTilt = dec(R.drawable.pet_sit_tilt);
+        bmpSitUp = dec(R.drawable.pet_sit_up);
+        bmpSitHappy = dec(R.drawable.pet_sit_happy);
+
+        petView = new PetView(this);
+        petView.setBitmaps(bmpIdle, null, 0f);
+
+        params = new WindowManager.LayoutParams(
+                sizePx, sizePx,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        params.gravity = Gravity.TOP | Gravity.START;
+        params.x = (screenW - sizePx) / 2;
+        params.y = Math.max(100, screenH - sizePx - (int) (160 * density));
+
+        petView.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        scaling = false;
+                        multiTouch = false;
+                        downRawX = ev.getRawX();
+                        downRawY = ev.getRawY();
+                        startX = params.x;
+                        startY = params.y;
+                        return true;
+
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                        if (ev.getPointerCount() >= 2) {
+                            multiTouch = true;
+                            scaling = true;
+                            initSpan = getSpan(ev);
+                            initSizePx = sizePx;
+                        }
+                        return true;
+
+                    case MotionEvent.ACTION_MOVE:
+                        if (scaling && ev.getPointerCount() >= 2) {
+                            float span = getSpan(ev);
+                            if (initSpan > 10f && span > 10f) {
+                                int ns = clamp((int) (initSizePx * (span / initSpan)), minPx, maxPx);
+                                if (Math.abs(ns - sizePx) >= 2) {
+                                    int old = sizePx;
+                                    sizePx = ns;
+                                    params.width = sizePx;
+                                    params.height = sizePx;
+                                    params.x = clamp(params.x - (sizePx - old) / 2, 0, Math.max(0, screenW - sizePx));
+                                    params.y = clamp(params.y - (sizePx - old) / 2, 0, Math.max(0, screenH - sizePx));
+                                    wm.updateViewLayout(petView, params);
+                                }
+                            }
+                            return true;
+                        }
+                        if (multiTouch) return true;
+
+                        float dx = ev.getRawX() - downRawX;
+                        float dy = ev.getRawY() - downRawY;
+                        if (mode != MODE_DRAG && Math.hypot(dx, dy) > 8 * density) {
+                            // 立即切震惊站立，无过渡
+                            mode = MODE_DRAG;
+                            petView.setBitmaps(bmpShock, null, 0f);
+                            petView.setScaleX(1f);
+                            petView.setScaleY(1f);
+                            petView.setRotation(0f);
+                            lastActivityTime = System.currentTimeMillis();
+                        }
+                        if (mode == MODE_DRAG) {
+                            params.x = clamp((int) (startX + dx), 0, Math.max(0, screenW - sizePx));
+                            params.y = clamp((int) (startY + dy), 0, Math.max(0, screenH - sizePx));
+                            wm.updateViewLayout(petView, params);
+                            // 拎起摇晃
+                            phase += 0.25f;
+                            float rot = (float) Math.sin(phase) * 7f;
+                            float liftY = (float) Math.sin(phase * 1.4f) * 4f * density;
+                            petView.setRotation(rot);
+                            petView.setLiftEffect(true, liftY);
+                        }
+                        return true;
+
+                    case MotionEvent.ACTION_POINTER_UP:
+                        if (ev.getPointerCount() <= 2) scaling = false;
+                        return true;
+
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        if (scaling || multiTouch) {
+                            scaling = false;
+                            multiTouch = false;
+                            int dp = Math.max(MIN_DP, Math.min(MAX_DP, Math.round(sizePx / density)));
+                            prefs.edit().putInt("size_dp", dp).apply();
+                            return true;
+                        }
+                        if (mode == MODE_DRAG) {
+                            petView.setLiftEffect(false, 0f);
+                            petView.setRotation(0f);
+                            mode = MODE_STAND;
+                            standEmoType = 2;
+                            standEmoUntil = System.currentTimeMillis() + 1400;
+                            petView.setBitmaps(bmpAngry, null, 0f);
+                            lastActivityTime = System.currentTimeMillis();
+                            return true;
+                        }
+                        // 点击：只改表情，不动不转
+                        long now = System.currentTimeMillis();
+                        if (now - lastTapTime < 1600) tapCount++;
+                        else tapCount = 1;
+                        lastTapTime = now;
+                        if (mode == MODE_SIT) {
+                            tapHappyUntil = now + 1800;
+                        } else if (mode == MODE_STAND) {
+                            standEmoType = (tapCount >= 2) ? 2 : 1;
+                            standEmoUntil = now + 1500;
+                            petView.setBitmaps(standEmoType == 2 ? bmpAngry : bmpShock, null, 0f);
+                            lastActivityTime = now;
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        prefListener = new SharedPreferences.OnSharedPreferenceChangeListener() {
+            @Override
+            public void onSharedPreferenceChanged(SharedPreferences sp, String key) {
+                if ("wander".equals(key)) {
+                    wanderEnabled = sp.getBoolean("wander", true);
+                } else if ("size_dp".equals(key)) {
+                    int dp = Math.max(MIN_DP, Math.min(MAX_DP, sp.getInt("size_dp", 150)));
+                    int ns = (int) (dp * density);
+                    if (ns != sizePx) {
+                        int old = sizePx;
+                        sizePx = ns;
+                        params.width = sizePx;
+                        params.height = sizePx;
+                        params.x = clamp(params.x - (sizePx - old) / 2, 0, Math.max(0, screenW - sizePx));
+                        params.y = clamp(params.y - (sizePx - old) / 2, 0, Math.max(0, screenH - sizePx));
+                        wm.updateViewLayout(petView, params);
+                    }
+                }
+            }
+        };
+        prefs.registerOnSharedPreferenceChangeListener(prefListener);
+
+        wm.addView(petView, params);
+        handler = new Handler(Looper.getMainLooper());
+        lastActivityTime = System.currentTimeMillis();
+        handler.post(ticker);
+    }
+
+    private Bitmap dec(int id) {
+        return BitmapFactory.decodeResource(getResources(), id);
+    }
+
+    private float getSpan(MotionEvent ev) {
+        if (ev.getPointerCount() < 2) return 0f;
+        return (float) Math.hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1));
+    }
+
+    private int clamp(int v, int min, int max) {
+        return Math.max(min, Math.min(max, v));
+    }
+
+    private void tick() {
+        long now = System.currentTimeMillis();
+        if (mode == MODE_DRAG) return;
+
+        // 站立临时表情
+        if (mode == MODE_STAND && standEmoType != 0) {
+            if (now >= standEmoUntil) {
+                standEmoType = 0;
+                petView.setBitmaps(bmpIdle, null, 0f);
+            }
+        }
+
+        // 坐姿：禁止全身呼吸缩放，只切头部图
+        if (mode == MODE_SIT) {
+            petView.setScaleX(1f);
+            petView.setScaleY(1f);
+            petView.setTranslationY(0f);
+            petView.setRotation(0f);
+
+            // 游荡：坐下满10秒，且未满2次连续坐下
+            if (wanderEnabled && sitCount < 2 && now - sitStartTime >= 10000) {
+                startWalk(now);
+                return;
+            }
+            // 摆弄裙摆：连续坐下满2次，待机满5秒
+            if (sitCount >= 2 && now - sitStartTime >= 5000) {
+                startSkirt(now);
+                return;
+            }
+
+            if (now < tapHappyUntil) {
+                petView.setBitmaps(bmpSitHappy, null, 0f);
+            } else {
+                long t = (now - sitStartTime) % 6000;
+                if (t < 2000) {
+                    petView.setBitmaps(bmpSitTilt, null, 0f);
+                } else if (t < 3000) {
+                    petView.setBitmaps(bmpSitTilt, bmpSitCenter, (t - 2000) / 1000f);
+                } else if (t < 5000) {
+                    petView.setBitmaps(bmpSitUp, null, 0f);
+                } else {
+                    petView.setBitmaps(bmpSitUp, bmpSitCenter, (t - 5000) / 1000f);
+                }
+            }
+            return;
+        }
+
+        // 摆弄裙摆
+        if (mode == MODE_SKIRT) {
+            long elapsed = now - skirtStartTime;
+            if (elapsed >= 2800) {
+                mode = MODE_STAND;
+                sitCount = 0;
+                lastActivityTime = now;
+                petView.setScaleX(1f);
+                petView.setScaleY(1f);
+                petView.setTranslationY(0f);
+                petView.setBitmaps(bmpIdle, null, 0f);
+                return;
+            }
+            petView.setScaleX(1f);
+            petView.setScaleY(1f);
+            petView.setTranslationY(0f);
+            int frame = (int) ((elapsed / 550) % 2);
+            if (frame != lastSkirtFrame) {
+                lastSkirtFrame = frame;
+                petView.setBitmaps(frame == 0 ? bmpSkirtPrep : bmpSkirtPlay, null, 0f);
+            }
+            return;
+        }
+
+        // 游荡走两步
+        if (mode == MODE_WALK) {
+            long elapsed = now - walkStartTime;
+            if (elapsed >= walkTotalMs) {
+                mode = MODE_STAND;
+                lastActivityTime = now;
+                petView.setScaleX(1f);
+                petView.setScaleY(1f);
+                petView.setTranslationY(0f);
+                petView.setBitmaps(bmpIdle, null, 0f);
+                return;
+            }
+            petView.setBitmaps(walkDir < 0 ? bmpWalkLeft : bmpWalkRight, null, 0f);
+            float stepPx = 14f * density;
+            float progress = elapsed / (float) walkTotalMs;
+            params.x = clamp((int) (params.x + walkDir * stepPx * (33f / walkTotalMs)), 0, Math.max(0, screenW - sizePx));
+            wm.updateViewLayout(petView, params);
+            // 每一步落脚弹跳（两步：sin周期两次）
+            float jump = -(float) (4.5 * density * Math.abs(Math.sin(progress * Math.PI * 2)));
+            petView.setTranslationY(jump);
+            petView.setScaleX(1f);
+            petView.setScaleY(1f);
+            return;
+        }
+
+        // 站立待机
+        petView.setTranslationY(0f);
+        petView.setRotation(0f);
+        petView.setScaleX(1f);
+        petView.setScaleY(1f);
+
+        // 连续坐下满2次：不再坐下，待机满5秒必摆弄裙摆
+        if (sitCount >= 2) {
+            if (now - lastActivityTime >= 5000) {
+                startSkirt(now);
+            }
+            return;
+        }
+
+        // 3秒无移动 -> 坐下
+        if (now - lastActivityTime >= 3000) {
+            mode = MODE_SIT;
+            sitCount = Math.min(2, sitCount + 1);
+            sitStartTime = now;
+            petView.setScaleX(1f);
+            petView.setScaleY(1f);
+            petView.setTranslationY(0f);
+            petView.setBitmaps(bmpSitCenter, null, 0f);
+        }
+    }
+
+    private void startWalk(long now) {
+        mode = MODE_WALK;
+        walkStartTime = now;
+        walkDir = Math.random() < 0.5 ? -1 : 1;
+        // 朝方向走
+        if (walkDir < 0 && params.x < 30 * density) walkDir = 1;
+        if (walkDir > 0 && params.x > screenW - sizePx - 30 * density) walkDir = -1;
+        petView.setScaleX(1f);
+        petView.setScaleY(1f);
+        petView.setTranslationY(0f);
+    }
+
+    private void startSkirt(long now) {
+        mode = MODE_SKIRT;
+        skirtStartTime = now;
+        lastSkirtFrame = -1;
+        petView.setScaleX(1f);
+        petView.setScaleY(1f);
+        petView.setTranslationY(0f);
+    }
+
+    private void setupNotification() {
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        NotificationChannel ch = new NotificationChannel(
+                "ning_pet_ch", "宁荣荣桌宠", NotificationManager.IMPORTANCE_LOW);
+        nm.createNotificationChannel(ch);
+        PendingIntent pi = PendingIntent.getActivity(this, 0,
+                new Intent(this, MainActivity.class),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(this, "ning_pet_ch")
+                .setContentTitle("宁荣荣在桌面上陪你")
+                .setContentText("点击回到设置页，或随时收起")
+                .setSmallIcon(R.drawable.ic_launcher)
+                .setContentIntent(pi)
+                .build();
+        startForeground(1001, n);
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        if (handler != null) handler.removeCallbacks(ticker);
+        if (prefs != null && prefListener != null) {
+            prefs.unregisterOnSharedPreferenceChangeListener(prefListener);
+        }
+        if (wm != null && petView != null) {
+            try {
+                wm.removeView(petView);
+            } catch (Exception ignored) {
+            }
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private static class PetView extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private Bitmap baseBitmap, overlayBitmap;
+        private float overlayAlpha = 0f;
+        private boolean liftEffect = false;
+        private float liftY = 0f;
+        private final RectF dst = new RectF();
+        private final float density;
+
+        public PetView(Context context) {
+            super(context);
+            density = context.getResources().getDisplayMetrics().density;
+        }
+
+        public void setBitmaps(Bitmap base, Bitmap overlay, float alpha) {
+            baseBitmap = base;
+            overlayBitmap = overlay;
+            overlayAlpha = alpha;
+            invalidate();
+        }
+
+        public void setLiftEffect(boolean on, float y) {
+            liftEffect = on;
+            liftY = y;
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int w = getWidth(), h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            canvas.save();
+            if (liftEffect) {
+                // 被拎起：整体微微上提+纵向拉长一点+脚下悬空
+                canvas.translate(0, liftY - 6f * density);
+                canvas.scale(0.97f, 1.04f, w / 2f, h / 2f);
+            }
+            dst.set(0, 0, w, h);
+            if (baseBitmap != null) {
+                paint.setAlpha(255);
+                canvas.drawBitmap(baseBitmap, null, dst, paint);
+            }
+            if (overlayBitmap != null && overlayAlpha > 0.001f) {
+                paint.setAlpha(Math.round(255 * Math.max(0f, Math.min(1f, overlayAlpha))));
+                canvas.drawBitmap(overlayBitmap, null, dst, paint);
+                paint.setAlpha(255);
+            }
+            canvas.restore();
+        }
+    }
+}
+EOF
+    SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+    PLATFORM_DIR=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -n 1)
+    ANDROID_JAR="$PLATFORM_DIR/android.jar"
+    BT_DIR=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)
+
+    mkdir -p build_proj/gen build_proj/classes build_proj/dex
+    "$BT_DIR/aapt2" compile --dir build_proj/res -o compiled_res.zip
+    "$BT_DIR/aapt2" link -o base.apk \
+      -I "$ANDROID_JAR" \
+      --manifest build_proj/AndroidManifest.xml \
+      --java build_proj/gen \
+      --min-sdk-version 26 \
+      --target-sdk-version 33 \
+      compiled_res.zip
+
+    javac --release 11 -cp "$ANDROID_JAR" -d build_proj/classes \
+      build_proj/gen/com/ning/pet/R.java \
+      build_proj/src/com/ning/pet/MainActivity.java \
+      build_proj/src/com/ning/pet/PetService.java
+
+    "$BT_DIR/d8" --release --min-api 26 --lib "$ANDROID_JAR" \
+      --output build_proj/dex \
+      build_proj/classes/com/ning/pet/*.class
+
+    (cd build_proj/dex && zip -q -u ../../base.apk classes.dex)
+    "$BT_DIR/zipalign" -f 4 base.apk aligned.apk
+    keytool -genkeypair -v -keystore debug.keystore -storepass android \
+      -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+      -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+    "$BT_DIR/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+      --key-pass pass:android --out ning-pet.apk aligned.apk
+    "$BT_DIR/apksigner" verify ning-pet.apk
+    ls -lh ning-pet.apk
+
+- name: Upload APK
+  uses: actions/upload-artifact@v4
+  with:
+    name: ning-pet-apk
+    path: ning-pet.apk
