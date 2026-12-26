@@ -48,7 +48,14 @@ jobs:
                   sizes = ndimage.sum(fg, flabeled, range(1, fn + 1))
                   main_idx = int(np.argmax(sizes)) + 1
                   main_size = sizes[main_idx - 1]
-                  keep = [i + 1 for i, s in enumerate(sizes) if s > main_size * 0.02]
+                  main_mask = flabeled == main_idx
+                  nearby_labels = set(np.unique(flabeled[
+                      ndimage.binary_dilation(main_mask, iterations=12)
+                  ]))
+                  keep = [
+                      i + 1 for i, s in enumerate(sizes)
+                      if i + 1 in nearby_labels or s > main_size * 0.02
+                  ]
                   fg_mask = np.isin(flabeled, keep)
                   alpha = np.where(fg_mask, alpha, 0).astype(np.uint8)
 
@@ -219,7 +226,7 @@ jobs:
                   root.addView(btnStop);
 
                   Switch wanderSwitch = new Switch(this);
-                  wanderSwitch.setText("待机时自行游荡（坐下10秒后）");
+                  wanderSwitch.setText("待机时自行游荡（坐下15秒后）");
                   wanderSwitch.setTextSize(16);
                   wanderSwitch.setTextColor(Color.rgb(50, 70, 70));
                   wanderSwitch.setPadding(0, 28, 0, 8);
@@ -262,7 +269,7 @@ jobs:
                   root.addView(seekSize);
 
                   TextView tips = new TextView(this);
-                  tips.setText("\n玩法：\n· 3秒无移动慢慢坐下；坐下后头部左歪/抬头循环，无全身缩放穿模\n· 坐下时点击：闭眼笑；连点同样只切表情\n· 连续坐下2次后，待机满5秒必定摆弄裙摆\n· 坐下10秒后开启游荡时每次走两步\n· 拖动：立即震惊站立+被拎起晃动，无过渡动画\n· 双指捏合：缩放（70～360dp）\n\n小米/荣耀建议开自启动，电池设为无限制。");
+                  tips.setText("\n玩法：\n· 5秒无操作后慢慢坐下；站立时有呼吸浮动\n· 坐姿：歪头/回正/抬头循环；坐下与站立平滑过渡\n· 坐下时点击：闭眼笑；连点同样只切表情\n· 连续坐下2次后，待机满5秒必定摆弄裙摆\n· 开启游荡后，坐下15秒随机方向走3步\n· 拖动：立即震惊站立+被拎起晃动，无过渡动画\n· 双指捏合：缩放（70～360dp）\n\n小米/荣耀建议开自启动，电池设为无限制。");
                   tips.setTextSize(14);
                   tips.setTextColor(Color.rgb(80, 90, 90));
                   tips.setPadding(0, 24, 0, 0);
@@ -321,6 +328,13 @@ jobs:
               private static final int MODE_WALK = 2;
               private static final int MODE_SKIRT = 3;
               private static final int MODE_DRAG = 4;
+              private static final int SIT_ENTRY_BLEND_MS = 1200;
+              private static final int WALK_STEPS = 3;
+              private static final int WALK_TOTAL_MS = 1350;
+              private static final int WALK_EXIT_BLEND_MS = 300;
+              private static final int SKIRT_ENTRY_BLEND_MS = 200;
+              private static final int SKIRT_EXIT_BLEND_MS = 500;
+              private static final int SKIRT_TOTAL_MS = 2800;
           
               private WindowManager wm;
               private PetView petView;
@@ -344,13 +358,15 @@ jobs:
               private int sitCount = 0; // 连续坐下次数 0,1,2
               private long lastActivityTime = 0;
               private long sitStartTime = 0;
+              private long sitPoseStartTime = 0;
               private long tapHappyUntil = 0;
               private long standEmoUntil = 0;
               private int standEmoType = 0; // 1 shock, 2 angry
           
               private long walkStartTime = 0;
               private int walkDir = -1; // -1 left, 1 right
-              private int walkTotalMs = 900; // 两步
+              private long standBlendStartTime = 0;
+              private Bitmap standBlendFrom;
               private long skirtStartTime = 0;
               private int lastSkirtFrame = 0;
           
@@ -469,6 +485,7 @@ jobs:
                                   if (mode != MODE_DRAG && Math.hypot(dx, dy) > 8 * density) {
                                       // 立即切震惊站立，无过渡
                                       mode = MODE_DRAG;
+                                      standBlendFrom = null;
                                       petView.setBitmaps(bmpShock, null, 0f);
                                       petView.setScaleX(1f);
                                       petView.setScaleY(1f);
@@ -590,29 +607,38 @@ jobs:
                       petView.setTranslationY(0f);
                       petView.setRotation(0f);
           
-                      // 游荡：坐下满10秒，且未满2次连续坐下
-                      if (wanderEnabled && sitCount < 2 && now - sitStartTime >= 10000) {
+                      // 开启游荡后，每次坐下满15秒随机游荡
+                      if (wanderEnabled && now - sitStartTime >= 15000) {
                           startWalk(now);
                           return;
                       }
                       // 摆弄裙摆：连续坐下满2次，待机满5秒
-                      if (sitCount >= 2 && now - sitStartTime >= 5000) {
+                      if (!wanderEnabled && sitCount >= 2 && now - sitStartTime >= 5000) {
                           startSkirt(now);
                           return;
                       }
           
                       if (now < tapHappyUntil) {
                           petView.setBitmaps(bmpSitHappy, null, 0f);
+                      } else if (now < sitPoseStartTime) {
+                          float alpha = (now - sitStartTime) / (float) SIT_ENTRY_BLEND_MS;
+                          petView.setBitmaps(bmpIdle, bmpSitTilt, alpha);
                       } else {
-                          long t = (now - sitStartTime) % 6000;
+                          long t = (now - sitPoseStartTime) % 8100;
                           if (t < 2000) {
                               petView.setBitmaps(bmpSitTilt, null, 0f);
                           } else if (t < 3000) {
                               petView.setBitmaps(bmpSitTilt, bmpSitCenter, (t - 2000) / 1000f);
-                          } else if (t < 5000) {
+                          } else if (t < 4000) {
+                              petView.setBitmaps(bmpSitCenter, null, 0f);
+                          } else if (t < 4600) {
+                              petView.setBitmaps(bmpSitCenter, bmpSitUp, (t - 4000) / 600f);
+                          } else if (t < 6600) {
                               petView.setBitmaps(bmpSitUp, null, 0f);
+                          } else if (t < 7600) {
+                              petView.setBitmaps(bmpSitUp, bmpSitCenter, (t - 6600) / 1000f);
                           } else {
-                              petView.setBitmaps(bmpSitUp, bmpSitCenter, (t - 5000) / 1000f);
+                              petView.setBitmaps(bmpSitCenter, bmpSitTilt, (t - 7600) / 500f);
                           }
                       }
                       return;
@@ -621,7 +647,7 @@ jobs:
                   // 摆弄裙摆
                   if (mode == MODE_SKIRT) {
                       long elapsed = now - skirtStartTime;
-                      if (elapsed >= 2800) {
+                      if (elapsed >= SKIRT_TOTAL_MS) {
                           mode = MODE_STAND;
                           sitCount = 0;
                           lastActivityTime = now;
@@ -634,7 +660,19 @@ jobs:
                       petView.setScaleX(1f);
                       petView.setScaleY(1f);
                       petView.setTranslationY(0f);
-                      int frame = (int) ((elapsed / 550) % 2);
+                      int frame = elapsed < SKIRT_ENTRY_BLEND_MS ? 1
+                              : 1 - (int) (((elapsed - SKIRT_ENTRY_BLEND_MS) / 550) % 2);
+                      if (elapsed >= SKIRT_TOTAL_MS - SKIRT_EXIT_BLEND_MS) {
+                          float alpha = (elapsed - (SKIRT_TOTAL_MS - SKIRT_EXIT_BLEND_MS))
+                                  / (float) SKIRT_EXIT_BLEND_MS;
+                          petView.setBitmaps(frame == 0 ? bmpSkirtPrep : bmpSkirtPlay, bmpIdle, alpha);
+                          return;
+                      }
+                      if (elapsed < SKIRT_ENTRY_BLEND_MS) {
+                          petView.setBitmaps(bmpSkirtPrep, bmpSkirtPlay,
+                                  elapsed / (float) SKIRT_ENTRY_BLEND_MS);
+                          return;
+                      }
                       if (frame != lastSkirtFrame) {
                           lastSkirtFrame = frame;
                           petView.setBitmaps(frame == 0 ? bmpSkirtPrep : bmpSkirtPlay, null, 0f);
@@ -642,25 +680,27 @@ jobs:
                       return;
                   }
           
-                  // 游荡走两步
+                  // 游荡走三步
                   if (mode == MODE_WALK) {
                       long elapsed = now - walkStartTime;
-                      if (elapsed >= walkTotalMs) {
+                      if (elapsed >= WALK_TOTAL_MS) {
                           mode = MODE_STAND;
                           lastActivityTime = now;
+                          standBlendStartTime = now;
+                          standBlendFrom = walkDir < 0 ? bmpWalkLeft : bmpWalkRight;
                           petView.setScaleX(1f);
                           petView.setScaleY(1f);
                           petView.setTranslationY(0f);
-                          petView.setBitmaps(bmpIdle, null, 0f);
                           return;
                       }
                       petView.setBitmaps(walkDir < 0 ? bmpWalkLeft : bmpWalkRight, null, 0f);
                       float stepPx = 14f * density;
-                      float progress = elapsed / (float) walkTotalMs;
-                      params.x = clamp((int) (params.x + walkDir * stepPx * (33f / walkTotalMs)), 0, Math.max(0, screenW - sizePx));
+                      float progress = elapsed / (float) WALK_TOTAL_MS;
+                      float distance = walkDir * stepPx * WALK_STEPS * (33f / WALK_TOTAL_MS);
+                      params.x = clamp((int) (params.x + distance), 0, Math.max(0, screenW - sizePx));
                       wm.updateViewLayout(petView, params);
-                      // 每一步落脚弹跳（两步：sin周期两次）
-                      float jump = -(float) (4.5 * density * Math.abs(Math.sin(progress * Math.PI * 2)));
+                      // 每一步落脚弹跳
+                      float jump = -(float) (4.5 * density * Math.abs(Math.sin(progress * Math.PI * WALK_STEPS)));
                       petView.setTranslationY(jump);
                       petView.setScaleX(1f);
                       petView.setScaleY(1f);
@@ -670,8 +710,19 @@ jobs:
                   // 站立待机
                   petView.setTranslationY(0f);
                   petView.setRotation(0f);
-                  petView.setScaleX(1f);
-                  petView.setScaleY(1f);
+                  if (standBlendFrom != null && now - standBlendStartTime < WALK_EXIT_BLEND_MS) {
+                      float alpha = (now - standBlendStartTime) / (float) WALK_EXIT_BLEND_MS;
+                      petView.setBitmaps(standBlendFrom, bmpIdle, alpha);
+                  } else {
+                      standBlendFrom = null;
+                      float breath = (float) Math.sin((now - lastActivityTime) * Math.PI * 2 / 3600f);
+                      petView.setScaleX(1f + breath * 0.018f);
+                      petView.setScaleY(1f + breath * 0.025f);
+                      petView.setTranslationY(-breath * 2.5f * density);
+                      if (mode == MODE_STAND && standEmoType == 0) {
+                          petView.setBitmaps(bmpIdle, null, 0f);
+                      }
+                  }
           
                   // 连续坐下满2次：不再坐下，待机满5秒必摆弄裙摆
                   if (sitCount >= 2) {
@@ -681,15 +732,16 @@ jobs:
                       return;
                   }
           
-                  // 3秒无移动 -> 坐下
-                  if (now - lastActivityTime >= 3000) {
+                  // 5秒无操作 -> 坐下
+                  if (now - lastActivityTime >= 5000) {
                       mode = MODE_SIT;
                       sitCount = Math.min(2, sitCount + 1);
                       sitStartTime = now;
+                      sitPoseStartTime = now + SIT_ENTRY_BLEND_MS;
                       petView.setScaleX(1f);
                       petView.setScaleY(1f);
                       petView.setTranslationY(0f);
-                      petView.setBitmaps(bmpSitCenter, null, 0f);
+                      petView.setBitmaps(bmpIdle, bmpSitTilt, 0f);
                   }
               }
           
